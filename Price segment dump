@@ -1,0 +1,263 @@
+
+WITH new_tags AS (
+  SELECT DISTINCT
+    product_id AS id,
+    LOWER(TRIM(division)) AS division,
+    article_type,
+    CASE
+  WHEN LOWER(TRIM(gender)) = 'men' THEN 'men'
+  WHEN LOWER(TRIM(gender)) IN ('women', 'womens') THEN 'women'
+  WHEN LOWER(TRIM(gender)) IN ('unisex', 'unsiex') THEN 'unisex'
+  ELSE LOWER(TRIM(gender))
+END AS gender,
+    LOWER(TRIM(brand)) AS brand
+  FROM `slikk-prod.slikkanalytics.new_taxonomy_product_tags`
+  WHERE article_type IS NOT NULL
+    AND division IS NOT NULL
+    AND gender IS NOT NULL
+    AND brand IS NOT NULL
+    AND TRIM(brand) != ''
+    AND LOWER(TRIM(gender)) IN (
+  'men',
+  'women',
+  'womens',
+  'unisex',
+  'unsiex'
+)
+),
+
+brand_sales AS (
+  SELECT
+    nt.division,
+    nt.article_type,
+    nt.gender,
+    nt.brand,
+    SUM(oi.sp * oi.quantity) AS gmv,
+    SUM(oi.quantity) AS qty
+  FROM `slikk-prod.slikkprodpublic.order_order` oo
+  JOIN `slikk-prod.slikkprodpublic.order_orderitem` oi
+    ON oo.id = oi.order_id
+  JOIN new_tags nt
+    ON nt.id = oi.product_id
+  WHERE oo.status NOT IN ('OPEN', 'FAILED')
+    AND oo.delivery_type != 'EXCHANGE'
+    AND oo.create_date >= TIMESTAMP(
+      '2026-01-01 00:00:00', 'Asia/Kolkata'
+    )
+  GROUP BY
+    nt.division,
+    nt.article_type,
+    nt.gender,
+    nt.brand
+),
+
+article_type_asp AS (
+  SELECT
+    division,
+    article_type,
+    gender,
+    SAFE_DIVIDE(SUM(gmv), SUM(qty)) AS article_type_asp
+  FROM brand_sales
+  GROUP BY
+    division,
+    article_type,
+    gender
+),
+
+brand_asp AS (
+  SELECT
+    division,
+    article_type,
+    gender,
+    brand,
+    qty,
+    SAFE_DIVIDE(gmv, qty) AS brand_asp
+  FROM brand_sales
+),
+
+classified AS (
+  SELECT
+    division,
+    article_type,
+    gender,
+    brand,
+    qty,
+    CASE
+      WHEN p70 = p120 AND p120 = p170 THEN 'E'
+      WHEN brand_asp >= p170 THEN 'P'
+      WHEN brand_asp >= p120 THEN 'MP'
+      WHEN brand_asp >= p70 THEN 'M'
+      ELSE 'E'
+    END AS price_point
+  FROM (
+    SELECT
+      b.division,
+      b.article_type,
+      b.gender,
+      b.brand,
+      b.qty,
+      b.brand_asp,
+
+      GREATEST(
+        CAST(ROUND(0.7 * a.article_type_asp, -2) AS INT64),
+        100
+      ) AS p70,
+
+      GREATEST(
+        CAST(ROUND(1.2 * a.article_type_asp, -2) AS INT64),
+        100
+      ) AS p120,
+
+      GREATEST(
+        CAST(ROUND(1.7 * a.article_type_asp, -2) AS INT64),
+        100
+      ) AS p170
+
+    FROM brand_asp b
+    JOIN article_type_asp a
+      USING (division, article_type, gender)
+  )
+),
+
+segment_ranges AS (
+  SELECT
+    division,
+    article_type,
+    gender,
+
+    MAX(article_type_asp) AS article_type_asp,
+
+    MAX(p70) AS p70,
+    MAX(p120) AS p120,
+    MAX(p170) AS p170
+
+  FROM (
+    SELECT
+      b.division,
+      b.article_type,
+      b.gender,
+      a.article_type_asp,
+
+      GREATEST(
+        CAST(ROUND(0.7 * a.article_type_asp, -2) AS INT64),
+        100
+      ) AS p70,
+
+      GREATEST(
+        CAST(ROUND(1.2 * a.article_type_asp, -2) AS INT64),
+        100
+      ) AS p120,
+
+      GREATEST(
+        CAST(ROUND(1.7 * a.article_type_asp, -2) AS INT64),
+        100
+      ) AS p170
+
+    FROM brand_asp b
+    JOIN article_type_asp a
+      USING (division, article_type, gender)
+  )
+  GROUP BY 1, 2, 3
+),
+
+segment_qty AS (
+  SELECT
+    division,
+    article_type,
+    gender,
+
+    SUM(qty) AS total_qty,
+
+    -- E SEGMENT
+    SUM(IF(price_point = 'E', qty, 0)) AS E_qty,
+    COUNT(DISTINCT IF(price_point = 'E', brand, NULL)) AS E_brand_count,
+    STRING_AGG(DISTINCT IF(price_point = 'E', brand, NULL), ', ')
+      AS E_brand_names,
+
+    -- M SEGMENT
+    SUM(IF(price_point = 'M', qty, 0)) AS M_qty,
+    COUNT(DISTINCT IF(price_point = 'M', brand, NULL)) AS M_brand_count,
+    STRING_AGG(DISTINCT IF(price_point = 'M', brand, NULL), ', ')
+      AS M_brand_names,
+
+    -- MP SEGMENT
+    SUM(IF(price_point = 'MP', qty, 0)) AS MP_qty,
+    COUNT(DISTINCT IF(price_point = 'MP', brand, NULL)) AS MP_brand_count,
+    STRING_AGG(DISTINCT IF(price_point = 'MP', brand, NULL), ', ')
+      AS MP_brand_names,
+
+    -- P SEGMENT
+    SUM(IF(price_point = 'P', qty, 0)) AS P_qty,
+    COUNT(DISTINCT IF(price_point = 'P', brand, NULL)) AS P_brand_count,
+    STRING_AGG(DISTINCT IF(price_point = 'P', brand, NULL), ', ')
+      AS P_brand_names
+
+  FROM classified
+  GROUP BY 1, 2, 3
+)
+
+SELECT
+  s.division,
+  s.article_type,
+  s.gender,
+
+  ROUND(r.article_type_asp, 2) AS article_type_asp,
+
+  r.p70,
+  r.p120,
+  r.p170,
+
+  -- PRICE RANGES
+  CONCAT('<', CAST(r.p70 AS STRING)) AS E_price_range,
+
+  CONCAT(
+    CAST(r.p70 AS STRING),
+    '-', CAST(r.p120 - 1 AS STRING)
+  ) AS M_price_range,
+
+  CONCAT(
+    CAST(r.p120 AS STRING),
+    '-', CAST(r.p170 - 1 AS STRING)
+  ) AS MP_price_range,
+
+  CONCAT('>', CAST(r.p170 - 1 AS STRING)) AS P_price_range,
+
+  -- TOTAL QUANTITY
+  s.total_qty,
+
+  -- E SEGMENT
+  s.E_qty,
+  ROUND(SAFE_DIVIDE(s.E_qty, s.total_qty) * 100, 2)
+    AS E_qty_contribution_pct,
+  s.E_brand_count,
+  s.E_brand_names,
+
+  -- M SEGMENT
+  s.M_qty,
+  ROUND(SAFE_DIVIDE(s.M_qty, s.total_qty) * 100, 2)
+    AS M_qty_contribution_pct,
+  s.M_brand_count,
+  s.M_brand_names,
+
+  -- MP SEGMENT
+  s.MP_qty,
+  ROUND(SAFE_DIVIDE(s.MP_qty, s.total_qty) * 100, 2)
+    AS MP_qty_contribution_pct,
+  s.MP_brand_count,
+  s.MP_brand_names,
+
+  -- P SEGMENT
+  s.P_qty,
+  ROUND(SAFE_DIVIDE(s.P_qty, s.total_qty) * 100, 2)
+    AS P_qty_contribution_pct,
+  s.P_brand_count,
+  s.P_brand_names
+
+FROM segment_qty s
+JOIN segment_ranges r
+  USING (division, article_type, gender)
+
+ORDER BY
+  s.division,
+  s.article_type,
+  s.gender;
